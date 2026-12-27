@@ -1,8 +1,14 @@
 CXX := g++
-CXXFLAGS := -std=c++20 -O2 -Wall -Wextra -pthread -Iinclude
+HAS_AVX2 := $(shell grep -m1 -qw avx2 /proc/cpuinfo 2>/dev/null && echo 1 || echo 0)
+ifeq ($(HAS_AVX2),1)
+AVX_FLAGS ?= -mavx2
+else
+AVX_FLAGS ?=
+endif
+CXXFLAGS := -std=c++20 -O3 -Wall -Wextra -pthread $(AVX_FLAGS) -Iinclude
 LDFLAGS := -pthread
 
-LIB_SRCS := src/packing.cpp src/kernels.cpp src/layers.cpp src/transformer.cpp src/model_io.cpp
+LIB_SRCS := src/packing.cpp src/kernels.cpp src/layers.cpp src/transformer.cpp src/model_io.cpp src/trainer.cpp
 LIB_OBJS := $(patsubst src/%.cpp,build/%.o,$(LIB_SRCS))
 MAIN_OBJ := build/main.o
 TEST_OBJ := build/test_bitnet.o

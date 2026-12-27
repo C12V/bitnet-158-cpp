@@ -43,7 +43,9 @@ float absmean_scale(const float* src, std::size_t len) noexcept {
     }
     double sum = 0.0;
     for (std::size_t i = 0; i < len; ++i) {
-        sum += std::abs(static_cast<double>(src[i]));
+        if (std::isfinite(src[i])) {
+            sum += std::abs(static_cast<double>(src[i]));
+        }
     }
     return static_cast<float>(sum / static_cast<double>(len) + static_cast<double>(kScaleEps));
 }
@@ -60,6 +62,10 @@ void quantize_weights_absmean_rowwise(const float* weights, std::size_t rows, st
         const float inv = 1.0f / gamma;
         row_scales[r] = gamma;
         for (std::size_t c = 0; c < cols; ++c) {
+            if (!std::isfinite(src[c])) {
+                dst[c] = 0;
+                continue;
+            }
             const float v = std::round(src[c] * inv);
             dst[c] = static_cast<std::int8_t>(std::clamp(v, -1.0f, 1.0f));
         }
@@ -82,6 +88,9 @@ void pack_i2s_row(const std::int8_t* trits, std::size_t cols, std::uint8_t* dst)
 void unpack_i2s_row(const std::uint8_t* src, std::size_t cols, std::int8_t* dst) {
     for (std::size_t c = 0; c < cols; ++c) {
         const std::uint8_t code = static_cast<std::uint8_t>((src[c >> 2] >> ((c & 3) * 2)) & 0x03u);
+        if (code == 3u) {
+            throw std::runtime_error("invalid I2_S trit code 0b11");
+        }
         dst[c] = static_cast<std::int8_t>(static_cast<int>(code) - 1);
     }
 }
@@ -169,30 +178,99 @@ PackedMatrix convert_packing(const PackedMatrix& src, PackingFormat dst_fmt) {
     return pack_trits(trits.data(), src.row_scales.data(), src.rows, src.cols, dst_fmt);
 }
 
-QuantizedActivations quantize_activations_int8(const float* x, std::size_t len) {
-    QuantizedActivations qa;
-    qa.data.assign(len, 0);
+void validate_packed_matrix(const PackedMatrix& mat) {
+    if (mat.rows == 0 || mat.cols == 0) {
+        throw std::runtime_error("packed matrix dimensions must be positive");
+    }
+    if (mat.row_bytes != packed_row_bytes(mat.format, mat.cols)) {
+        throw std::runtime_error("packed matrix row stride mismatch");
+    }
+    if (mat.data.size() != mat.rows * mat.row_bytes) {
+        throw std::runtime_error("packed matrix byte size mismatch");
+    }
+    if (mat.row_scales.size() != mat.rows) {
+        throw std::runtime_error("packed matrix row_scales size mismatch");
+    }
+    for (float s : mat.row_scales) {
+        if (!std::isfinite(s) || s < 0.0f) {
+            throw std::runtime_error("packed matrix contains invalid row scale");
+        }
+    }
+    if (mat.format == PackingFormat::Base3Packed) {
+        for (std::uint8_t b : mat.data) {
+            if (b >= 243u) {
+                throw std::runtime_error("invalid Base3Packed byte value");
+            }
+        }
+    } else if (mat.format == PackingFormat::I2_S) {
+        for (std::uint8_t b : mat.data) {
+            if ((b & 0x03u) == 3u || ((b >> 2) & 0x03u) == 3u ||
+                ((b >> 4) & 0x03u) == 3u || ((b >> 6) & 0x03u) == 3u) {
+                throw std::runtime_error("invalid I2_S trit code 0b11");
+            }
+        }
+    } else {
+        throw std::runtime_error("unknown packing format");
+    }
+}
+
+void validate_packed_matrix(const PackedMatrix& mat, std::size_t expected_rows,
+                            std::size_t expected_cols) {
+    if (mat.rows != expected_rows || mat.cols != expected_cols) {
+        throw std::runtime_error("packed matrix shape mismatch against model config");
+    }
+    validate_packed_matrix(mat);
+}
+
+float quantize_activations_int8_into(const float* x, std::size_t len, std::int8_t* dst) noexcept {
     if (len == 0) {
-        qa.scale = 1.0f;
-        return qa;
+        return 1.0f;
     }
     float max_abs = 0.0f;
     for (std::size_t i = 0; i < len; ++i) {
-        const float a = std::abs(x[i]);
+        const float v = x[i];
+        if (!std::isfinite(v)) {
+            continue;
+        }
+        const float a = std::abs(v);
         if (a > max_abs) {
             max_abs = a;
         }
     }
-    if (max_abs <= 1e-12f) {
-        qa.scale = 1.0f;
-        return qa;
+    if (max_abs <= 1e-12f || !std::isfinite(max_abs)) {
+        for (std::size_t i = 0; i < len; ++i) {
+            const float v = x[i];
+            if (std::isinf(v)) {
+                dst[i] = std::signbit(v) ? std::int8_t(-127) : std::int8_t(127);
+            } else {
+                dst[i] = 0;
+            }
+        }
+        return 1.0f;
     }
-    const float inv_scale = 127.0f / max_abs;
-    qa.scale = max_abs / 127.0f;
+    const double inv_scale = 127.0 / static_cast<double>(max_abs);
+    const float scale = max_abs / 127.0f;
     for (std::size_t i = 0; i < len; ++i) {
-        const long v = std::lround(static_cast<double>(x[i]) * static_cast<double>(inv_scale));
-        qa.data[i] = static_cast<std::int8_t>(std::clamp(v, -127L, 127L));
+        const float v = x[i];
+        if (std::isnan(v)) {
+            dst[i] = 0;
+            continue;
+        }
+        if (std::isinf(v)) {
+            dst[i] = std::signbit(v) ? std::int8_t(-127) : std::int8_t(127);
+            continue;
+        }
+        const double scaled = static_cast<double>(v) * inv_scale;
+        const double clamped = std::clamp(scaled, -127.0, 127.0);
+        dst[i] = static_cast<std::int8_t>(std::lround(clamped));
     }
+    return scale;
+}
+
+QuantizedActivations quantize_activations_int8(const float* x, std::size_t len) {
+    QuantizedActivations qa;
+    qa.data.assign(len, 0);
+    qa.scale = quantize_activations_int8_into(x, len, qa.data.data());
     return qa;
 }
 

@@ -80,6 +80,11 @@ PackedMatrix quantize_and_pack(const float* weights, std::size_t rows, std::size
 std::vector<std::int8_t> unpack_to_trits(const PackedMatrix& mat);
 PackedMatrix convert_packing(const PackedMatrix& src, PackingFormat dst_fmt);
 
+void validate_packed_matrix(const PackedMatrix& mat);
+void validate_packed_matrix(const PackedMatrix& mat, std::size_t expected_rows,
+                            std::size_t expected_cols);
+
+float quantize_activations_int8_into(const float* x, std::size_t len, std::int8_t* dst) noexcept;
 QuantizedActivations quantize_activations_int8(const float* x, std::size_t len);
 
 }

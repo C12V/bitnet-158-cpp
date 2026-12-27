@@ -1,90 +1,147 @@
 # bitnet-158-cpp
 
-Motor de inferencia ternario em C++20 (zero dependencias externas) seguindo **BitNet b1.58** (Ma et al., 2024) e os kernels de multiplicacao de matriz sem multiplicadores do **bitnet.cpp** (Wang et al., 2024).
+Motor de treinamento QAT (Straight-Through Estimator) e inferencia ternaria em C++20 sem dependencias externas, seguindo **BitNet b1.58** (Ma et al., 2024; 2B4T 2025) e kernels sem multiplicadores no estilo **bitnet.cpp** (Wang et al., 2024).
+
+## Arquitetura v2
+
+- **SubLN:** RMSNorm antes de `wo` (pos-atencao) e `ffn.down` (pos-FFN), ativavel via `ModelConfig::use_subln` e persistido no cabecalho binario `.b158` v2.
+- **FFN configuravel:** suporte a **ReLU^2** (`max(0, x)^2` com gating, BitNet b1.58 2B4T 2025) e **SwiGLU**.
+- **Zero-allocation inference:** `InferenceScratch` pre-alocado concentra ativacoes, buffers de atencao, LUTs TL1 e quantizacao INT8 sem nenhuma alocacao de heap dentro de `forward_token`.
+- **ThreadPool persistente:** `include/bitnet/thread_pool.hpp` mantem workers reutilizaveis com despacho sincrono livre de `std::function`, eliminando criacao de threads por GEMV.
+- **RoPE pre-computado:** tabela `RopeTable` de `cos`/`sin` gerada uma unica vez na criacao ou carregamento do modelo, com rotacao inversa exata para backpropagation.
 
 ## Aritmetica ternaria e empacotamento
 
-1. **Quantizacao absmean por linha:** cada linha $W_r$ e escalada por $\gamma_r = \mathrm{mean}(|W_r|) + \epsilon$ ($\epsilon = 10^{-8}$) e arredondada para o conjunto ternario:
+1. **Quantizacao absmean por linha:** cada linha $W_r$ e escalada por $\gamma_r = \mathrm{mean}(|W_r|) + \epsilon$ ($\epsilon = 10^{-8}$) e arredondada para $\{-1, 0, +1\}$:
 
-   $$\tilde{W}_{rj} = \mathrm{clip}\!\left(\mathrm{round}\!\left(\frac{W_{rj}}{\gamma_r}\right), -1, +1\right) \in \{-1, 0, +1\}$$
+   $$\tilde{W}_{rj} = \mathrm{clip}\!\left(\mathrm{round}\!\left(\frac{W_{rj}}{\gamma_r}\right), -1, +1\right)$$
 
-2. **Formatos compactos de armazenamento:**
-   - **`I2_S` (4 trits/byte):** codifica cada trit $t \in \{-1, 0, +1\}$ como $u = t + 1 \in \{0, 1, 2\}$ em 2 bits, empacotando 4 pesos por `uint8_t` (**2.00 bits/peso**, compressao de **16x** sobre FP32 excluindo escalas de linha).
-   - **`Base3Packed` (5 trits/byte):** explora $3^5 = 243 \le 256$ codificando 5 digitos em base 3 em um unico byte:
+2. **Formatos compactos:**
+   - **`I2_S` (4 trits/byte):** codifica $\{-1, 0, +1\}$ como $\{0, 1, 2\}$ em 2 bits (2.00 bits/peso). O codigo `0b11` e rejeitado na decodificacao, nos kernels e no loader `.b158`.
+   - **`Base3Packed` (5 trits/byte):** codifica 5 digitos em base 3 em um unico byte ($3^5 = 243 \le 256$), atingindo ~1.61 bits/peso incluindo padding de linha. Bytes `>= 243` sao rejeitados.
 
-     $$b = d_0 + 3 d_1 + 9 d_2 + 27 d_3 + 81 d_4 \in [0, 242]$$
-
-     Alcanca **1.60 bits/peso** (proximo do limite teorico $\log_2 3 \approx 1.585$ bits/peso, ~**20x** sobre FP32 excluindo escalas).
-
-3. **Quantizacao dinamica de ativacoes (INT8 absmax):** por token, $s_x = \max_j |x_j| / 127$ e $q_j = \mathrm{clip}(\mathrm{round}(x_j / s_x), -127, 127)$. A saida linear e recuperada por:
+3. **Quantizacao dinamica de ativacoes (INT8 absmax):** entradas nao finitas sao sanitizadas antes do calculo de escala (`NaN` -> `0`, `+Inf`/`-Inf` -> `+127`/`-127`, escala sempre finita e positiva). A saida linear e recuperada por:
 
    $$y_r = \gamma_r \cdot s_x \cdot \sum_{j=0}^{K-1} \tilde{W}_{rj} q_j$$
 
-## Kernels mpGEMM sem multiplicadores
+## Kernels AVX2 e fallback escalar
 
-- **`gemv_zero_mul`:** desempacota cada trit e acumula em `int32_t` apenas com soma condicional (`+1`), subtracao (`-1`) ou salto (`0`). Nenhuma multiplicacao no loop interno.
-- **`gemv_lut_tl1` (padrao TL1):** divide as ativacoes INT8 em grupos de 4 elementos e constroi uma tabela de lookup com todas as $3^4 = 81$ combinacoes lineares ternarias possiveis. A construcao da tabela usa apenas adicoes e subtracoes por expansao em base 3. Como a soma maxima em modulo de 4 valores em $[-127, 127]$ e $508$, cada entrada cabe em `int16_t` (162 bytes por grupo de 4 ativacoes). No formato `I2_S`, cada byte representa exatamente 4 trits e indexa a tabela diretamente via mapeamento estatico `kI2SToLut81[256]`.
-- Ambos os kernels suportam despacho paralelo por blocos de linhas com `std::thread` e produzem resultados bit-a-bit identicos a referencia `int32_t`.
+Todos os kernels possuem fallback escalar compilavel sem `-mavx2` e produzem resultados bit-a-bit identicos (`max_diff == 0`) a referencia `int32_t`:
 
-## Arquitetura do Transformer
+- **`gemv_lut_tl1_avx2_raw` (`vpshufb` / `_mm256_shuffle_epi8`):** LUT 2-trits dividida em bytes `lo`/`hi` em registradores YMM processando 16 linhas por passo. Acumula em `int16_t` com flush para `int32_t` a cada 64 bytes (sem overflow) e verifica codigos `0b11` via tabela de validacao.
+- **`gemv_zero_mul_avx2_raw` (bit-plane sem multiplicacao):** extrai mascaras de `+1` e `-1` a partir dos 2 bits de cada codigo `I2_S` usando apenas `_mm256_and_si256`, `_mm256_cmpeq_epi16`, `_mm256_add_epi16` e `_mm256_sub_epi16`, sem `imul`, `pmullw`, `pmaddwd` ou `pmaddubsw`.
+- **`gemv_lut_tl1_scalar_raw` / `gemv_zero_mul_scalar_raw`:** caminho portavel para `I2_S` e `Base3Packed`, incluindo validacao estrita de bytes invalidos.
 
-- `include/bitnet/packing.hpp`, `src/packing.cpp`: quantizacao absmean, empacotamento `I2_S` e `Base3Packed`, conversao entre formatos e quantizacao INT8 de ativacoes.
-- `include/bitnet/kernels.hpp`, `src/kernels.cpp`: tabela TL1, kernels `gemv_zero_mul`, `gemv_lut_tl1`, referencia INT8/FP32 e execucao multi-thread.
-- `include/bitnet/layers.hpp`, `src/layers.cpp`: `RMSNorm`, `RoPE` (Rotary Positional Embeddings), `BitLinear` e FFN `SwiGLU`.
-- `include/bitnet/transformer.hpp`, `src/transformer.cpp`: blocos Transformer causais com suporte a GQA (`n_kv_heads`), KV-Cache e `forward_token` / `forward_sequence`.
-- `include/bitnet/model_io.hpp`, `src/model_io.cpp`: serializacao binaria `.b158` com checksum FNV-1a 64-bit e validacao de bytes em base 3.
-- `src/main.cpp`: CLI com subcomandos `bench`, `quantize` e `forward`.
-- `tests/test_bitnet.cpp`: 21 testes unitarios e de integracao.
+## Treinamento QAT (STE) em C++20
+
+- Pesos latentes FP32 com quantizacao ternaria absmean no forward e **Straight-Through Estimator (STE)** no backward.
+- Backpropagation analitico completo por Cross-Entropy, `lm_head`, `RMSNorm`/`SubLN`, `ReLU^2`/`SwiGLU`, `Causal GQA Attention`, `RoPE` inverso e embeddings.
+- Otimizador **AdamW** com warmup linear, cosine LR decay e gradient clipping por norma L2 global.
+- Exportacao direta para `.b158` v2 (`I2_S` ou `Base3Packed`) com avaliacao de **Train/Val Perplexity (PPL)** antes e depois do empacotamento.
+- Validacao numerica por diferencas finitas (`l2_rel_err < 1e-3`) em cada camada do grafo.
+
+## Estrutura do projeto
+
+- `include/bitnet/thread_pool.hpp`: pool persistente de threads.
+- `include/bitnet/packing.hpp`, `src/packing.cpp`: quantizacao absmean, sanitizacao `NaN`/`Inf`, empacotamento/validacao `I2_S` e `Base3Packed`.
+- `include/bitnet/kernels.hpp`, `src/kernels.cpp`: kernels AVX2 TL1 (`vpshufb`), AVX2 `I2_S` bit-plane zero-mul, fallback escalar e `KernelScratch`.
+- `include/bitnet/layers.hpp`, `src/layers.cpp`: `RMSNorm` + backward, `RopeTable` + backward, `BitLinear` com SubLN, `GatedFFN` (`ReluSquared` e `SwiGLU`).
+- `include/bitnet/transformer.hpp`, `src/transformer.cpp`: `ModelConfig`, `KVCache`, `InferenceScratch`, `BitNetModel` e amostragem `temperature`/`top-k`/`top-p`.
+- `include/bitnet/model_io.hpp`, `src/model_io.cpp`: serializacao `.b158` v2 com checksum FNV-1a 64-bit e checagem estrita de dimensoes, flags SubLN, enum de ativacao, codigos ternarios e escalas finitas.
+- `include/bitnet/trainer.hpp`, `src/trainer.cpp`: treinamento QAT/STE, AdamW, avaliacao de PPL e exportacao `.b158`.
+- `examples/corpus.txt`: corpus textual de dominio proprio (6288 bytes) para treino byte-level.
+- `src/main.cpp`: CLI com `bench`, `quantize`, `forward`, `train` e `generate`.
+- `tests/test_bitnet.cpp`: 34 testes unitarios, adversariais, gradient checks, convergencia QAT e benchmark.
 
 ## Compilacao e testes
 
-Requer `g++` com suporte a C++20 e `make`.
+Requer `g++` com suporte a C++20 e `make`. O `Makefile` detecta suporte a AVX2 e compila com `-std=c++20 -O3 -Wall -Wextra -pthread` (com `-mavx2` quando disponivel).
 
 ```bash
 make
 make test
 ```
 
+Para validar o fallback escalar puro:
+
+```bash
+make clean && make AVX_FLAGS="" && make AVX_FLAGS="" test
+```
+
 ## Uso da CLI
 
-Benchmark completo (modelo sintetico 2 camadas, `dim=512`, `hidden=1408`, 6.68M parametros lineares):
+Benchmark de inferencia:
 
 ```bash
+./build/bitnet bench --format i2s --kernel tl1 --threads 4
+./build/bitnet bench --format i2s --kernel zero_mul --threads 4
 ./build/bitnet bench --format base3 --kernel tl1 --threads 1
-./build/bitnet bench --format i2s --kernel tl1 --threads 1
-./build/bitnet bench --format base3 --kernel zero_mul --threads 4
 ```
 
-Quantizacao e salvamento em `.b158`:
+Treinamento QAT e exportacao para `.b158` v2:
 
 ```bash
-./build/bitnet quantize --output modelo.b158 --dim 256 --hidden 704 --heads 4 --layers 2 --vocab 512 --format base3 --seed 42
+./build/bitnet train --corpus examples/corpus.txt --out model.b158 \
+  --dim 64 --hidden 176 --heads 4 --layers 2 --seq 64 --train-seq 48 \
+  --batch 4 --steps 1500 --lr 0.01 --format i2s --act relu2 --subln 1 --seed 42
 ```
 
-Inferencia causal com KV-Cache:
+Geracao de texto exclusivamente com kernels ternarios sem multiplicadores:
 
 ```bash
+./build/bitnet generate --model model.b158 --prompt "The morning wind " \
+  --max-tokens 100 --temp 0.5 --top-k 10 --top-p 0.9 --kernel tl1 --threads 1
+```
+
+Quantizacao e forward isolado:
+
+```bash
+./build/bitnet quantize --output modelo.b158 --dim 256 --hidden 704 --heads 4 --layers 2 --vocab 512 --format i2s --act relu2 --subln 1
 ./build/bitnet forward --model modelo.b158 --tokens "1,5,12,3" --kernel tl1 --threads 2 --topk 5
 ```
 
-## Resultados observados
+## Resultados medidos
 
-Saida de `./build/bitnet bench` (GCC 14.2.0, `-std=c++20 -O2`, single-thread, 6.684.672 parametros lineares):
+Ambiente: GCC 14.2.0, `-std=c++20 -O3 -mavx2`, modelo sintetico 2 camadas (`dim=512`, `hidden=1408`, `heads=8`, `vocab=512`, `act=relu2`, `subln=on`, 6.684.672 parametros lineares, 64 tokens):
 
 | Configuracao | RAM linear | Razao vs FP32 | bits/peso | Throughput | GOPS efetivos |
 | --- | --- | --- | --- | --- | --- |
 | FP32 referencia | 25.5000 MiB | 1.00x | 32.0000 | - | - |
-| `I2_S` + `tl1` | 1.6367 MiB | 15.58x | 2.0000 | 987.77 tokens/s | 13.21 |
-| `Base3Packed` + `tl1` | 1.3242 MiB | 19.26x | 1.6078 | 476.67 tokens/s | 6.37 |
+| `I2_S` + `tl1_scalar` (1t) | 1.6367 MiB | 15.58x | 2.0000 | 931.36 tokens/s | 12.45 |
+| `I2_S` + `tl1` AVX2 (1t) | 1.6367 MiB | 15.58x | 2.0000 | 1730.50 tokens/s | 23.14 |
+| `I2_S` + `tl1` AVX2 (2t) | 1.6367 MiB | 15.58x | 2.0000 | 2128.02 tokens/s | 28.45 |
+| `I2_S` + `tl1` AVX2 (4t) | 1.6367 MiB | 15.58x | 2.0000 | 2607.89 tokens/s | 34.87 |
+| `I2_S` + `zero_mul` AVX2 (1t) | 1.6367 MiB | 15.58x | 2.0000 | 1914.58 tokens/s | 25.60 |
+| `I2_S` + `zero_mul` AVX2 (4t) | 1.6367 MiB | 15.58x | 2.0000 | 3070.30 tokens/s | 41.05 |
+| `Base3Packed` + `tl1` (1t) | 1.3242 MiB | 19.26x | 1.6078 | 476.53 tokens/s | 6.37 |
 
-Precisao observada em relacao ao kernel ternario FP32 de referencia (com ativacoes INT8 dinamicas):
+Microbenchmark isolado da matriz `1408x512` (`I2_S`, TL1): `scalar=0.1004 ms`, `avx2(1t)=0.0514 ms` (`1.95x`), `avx2(2t)=0.0413 ms`, `avx2(4t)=0.0259 ms`.
+
+Paridade numerica:
 
 - `l2 rel err zm/fp32`: `7.447e-03`
 - `l2 rel err tl1/fp32`: `7.447e-03`
-- `max rel err zm/fp32`: `1.980e+00` (dominado por saidas proximas de zero onde ha cancelamento de sinais)
-- `max rel err tl1/zm`: `0.000e+00` (equivalencia exata bit-a-bit entre `gemv_lut_tl1` e `gemv_zero_mul`)
+- `max rel err tl1/zm`: `0.000e+00`
+- `max rel err tl1/sc`: `0.000e+00`
 
-`I2_S` oferece throughput mais alto no lookup TL1 porque cada byte alinha exatamente com um grupo de 4 trits, enquanto `Base3Packed` prioriza densidade de memoria (~1.61 bits/peso incluindo padding de linha de matrizes com largura nao multipla de 5).
+Treinamento QAT em `examples/corpus.txt` (6288 bytes, `dim=64`, `hidden=176`, `heads=4`, `layers=2`, `act=relu2`, `subln=on`, `format=I2_S`, `steps=1500`, `batch=4`, `train_seq=48`, 29.43s):
+
+- `loss`: `5.9239` -> `1.2030`
+- `train PPL`: `3.2194` (pre-pack) / `3.2193` (packed `.b158`)
+- `val PPL`: `12.9220` (pre-pack) / `12.9170` (packed `.b158`)
+- Paridade de logits QAT vs `.b158` recarregado (teste de 500 steps): `L2 rel err = 1.504e-07`
+- Tamanho empacotado: `34.75 KiB` (`13.12x` vs FP32 linear incluindo escalas de linha)
+
+Amostras geradas exclusivamente pelos kernels `I2_S` + `tl1` apos o treino de 1500 steps:
+
+```text
+prompt: "The morning wind " (temp=0.0 greedy)
+The morning wind the mark baster roof the clout the spass of slow the sader the mark wingle basthe packes strat the c
+
+prompt: "Every binary file " (temp=0.5 top-k=10 top-p=0.9)
+Every binary file share beach and the mills the packes silver the spare the pare shass lows pald.
+The hark paser the s
+```
 
 ## Licenca
 
