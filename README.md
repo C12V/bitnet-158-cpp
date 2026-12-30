@@ -1,5 +1,7 @@
 # bitnet-158-cpp
 
+[![CI](https://github.com/C12V/bitnet-158-cpp/actions/workflows/ci.yml/badge.svg)](https://github.com/C12V/bitnet-158-cpp/actions/workflows/ci.yml)
+
 Motor de treinamento QAT (Straight-Through Estimator) e inferencia ternaria em C++20 sem dependencias externas, seguindo **BitNet b1.58** (Ma et al., 2024; 2B4T 2025) e kernels sem multiplicadores no estilo **bitnet.cpp** (Wang et al., 2024).
 
 ## Arquitetura v2
